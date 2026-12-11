@@ -11,10 +11,25 @@ function element(tag, className, text) {
   if (text != null) node.textContent = text;
   return node;
 }
+async function fetchHealth() {
+  try {
+    const response = await fetch('api/health');
+    if (!response.ok) return null;
+    return await response.json();
+  } catch (error) {
+    return null;
+  }
+}
 async function home() {
   const container = $('#scenes');
   try {
-    const scenes = await loadJSON('data/scenarios/index.json');
+    const [scenes, health] = await Promise.all([loadJSON('data/scenarios/index.json'), fetchHealth()]);
+    if (health?.ai_configured) {
+      const badge = $('#mode-badge');
+      if (badge) { badge.innerHTML = '<i></i> AI CHAT'; badge.classList.add('is-ai'); }
+      const foot = $('#home-foot');
+      if (foot) foot.textContent = '✳ 已連接本機 AI 後端，進入情境將啟用多輪 AI 對話；提示與查詞仍為 Demo 資料。';
+    }
     container.replaceChildren();
     const icons = ['💪', '☕', '🌿'];
     scenes.forEach((scene, index) => {
@@ -33,7 +48,7 @@ async function chat() {
   const errorBox = $('#error');
   try {
     const id = new URLSearchParams(location.search).get('scene');
-    const index = await loadJSON('data/scenarios/index.json');
+    const [index, health] = await Promise.all([loadJSON('data/scenarios/index.json'), fetchHealth()]);
     const entry = index.find((item) => item.id === id);
     if (!entry) throw new Error('找不到這個情境，請回首頁選擇。');
     const scene = await loadJSON(entry.file);
@@ -53,11 +68,18 @@ async function chat() {
     }
     $('#close-dialog').addEventListener('click', () => dialog.close());
     dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
-    function addMessage(role, text) {
+    const aiAvailable = Boolean(health?.ai_configured);
+    let mode = aiAvailable ? 'ai' : 'demo';
+    let isSending = false;
+    const aiHistory = scene.opening_ko ? [{ role: 'assistant', text: scene.opening_ko }] : [];
+    let turn = 0;
+
+    function addMessage(role, text, sourceMode = mode) {
       const row = element('div', `message-row ${role}`);
       if (role === 'assistant') row.append(element('div', 'message-avatar', '✳'));
       const wrap = element('div', 'message-wrap');
-      wrap.append(element('div', 'message-name', role === 'assistant' ? '친구 · 朋友' : '나 · 我'));
+      const assistantLabel = sourceMode === 'ai' ? '친구 · AI' : '친구 · Demo';
+      wrap.append(element('div', 'message-name', role === 'assistant' ? assistantLabel : '나 · 我'));
       const bubble = element('div', 'bubble');
       if (role === 'assistant') {
         const words = [...(scene.vocabulary || [])].sort((a, b) => b.surface.length - a.surface.length);
@@ -73,7 +95,37 @@ async function chat() {
       } else bubble.textContent = text;
       wrap.append(bubble); row.append(wrap); $('#messages').append(row); row.scrollIntoView({block:'nearest'});
     }
-    (scene.demo_messages?.length ? scene.demo_messages : [{role:'assistant',text:scene.opening_ko}]).forEach((message) => addMessage(message.role, message.text));
+
+    function renderConversation() {
+      $('#messages').replaceChildren();
+      $('#chat-error').hidden = true;
+      const badge = $('#mode-badge');
+      const noticeText = $('#mode-notice-text');
+      const toggle = $('#mode-toggle');
+      if (mode === 'ai') {
+        if (badge) { badge.innerHTML = '<i></i> AI CHAT'; badge.classList.add('is-ai'); }
+        if (noticeText) noticeText.textContent = '✳ AI 模式：回覆由後端 LLM 依實際對話上下文生成；右側提示與「查韓文」仍為 Demo 固定資料。';
+        if (toggle) { toggle.hidden = false; toggle.textContent = '切換為 Demo 模式'; }
+        aiHistory.forEach((message) => addMessage(message.role, message.text, 'ai'));
+      } else {
+        if (badge) { badge.innerHTML = '<i></i> DEMO MODE'; badge.classList.remove('is-ai'); }
+        if (noticeText) {
+          noticeText.textContent = aiAvailable
+            ? '✳ Demo 模式：目前為情境固定回覆，不呼叫 AI。'
+            : '✳ Demo 模式：回覆由情境資料模擬，尚未連接 AI。';
+        }
+        if (toggle) { toggle.hidden = !aiAvailable; toggle.textContent = '切換為 AI 模式'; }
+        const demoInitial = scene.demo_messages?.length ? scene.demo_messages : [{ role: 'assistant', text: scene.opening_ko }];
+        demoInitial.forEach((message) => addMessage(message.role, message.text, 'demo'));
+      }
+    }
+
+    $('#mode-toggle')?.addEventListener('click', () => {
+      if (isSending || !aiAvailable) return;
+      mode = mode === 'ai' ? 'demo' : 'ai';
+      renderConversation();
+    });
+    renderConversation();
     function list(target, items, render) { const ul = element('ul'); items.forEach((item) => { const li = element('li'); render(li, item); ul.append(li); }); $(target).append(ul); }
     list('#ideas', scene.reply_ideas_zh || [], (li, item) => { li.textContent = item; });
     list('#vocab-hints', scene.vocabulary || [], (li, word) => { li.textContent = `${word.lemma} · ${word.meaning_zh}`; });
@@ -150,14 +202,57 @@ async function chat() {
     $('#lookup-input').addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); selectedMarker = null; runLookup(event.currentTarget.value); }
     });
-    let turn = 0;
-    $('#chat-form').addEventListener('submit', (event) => {
-      event.preventDefault(); const input = $('#message-input'); const value = input.value.trim(); if (!value) return;
+    const sendButton = $('#chat-form .send');
+    const chatError = $('#chat-error');
+    const modeToggle = $('#mode-toggle');
+    $('#chat-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (isSending) return;
+      const input = $('#message-input');
+      const value = input.value.trim();
+      if (!value) return;
       if (markers().length) { $('#draft-warning').hidden = false; input.focus(); return; }
-      addMessage('user', value); input.value = ''; updateMarkers();
-      const matches = (scene.responses || []).filter((response) => response.keywords.some((keyword) => value.includes(keyword)));
-      const choices = matches.length ? matches.map((match) => match.text) : scene.fallback_replies;
-      addMessage('assistant', choices[turn % choices.length]); turn++; input.focus();
+      chatError.hidden = true;
+
+      if (mode === 'demo') {
+        addMessage('user', value, 'demo'); input.value = ''; updateMarkers();
+        const matches = (scene.responses || []).filter((response) => response.keywords.some((keyword) => value.includes(keyword)));
+        const choices = matches.length ? matches.map((match) => match.text) : scene.fallback_replies;
+        addMessage('assistant', choices[turn % choices.length], 'demo'); turn++; input.focus();
+        return;
+      }
+
+      isSending = true;
+      sendButton.disabled = true;
+      sendButton.textContent = '等待回覆…';
+      if (modeToggle) modeToggle.disabled = true;
+
+      const payloadMessages = [...aiHistory, { role: 'user', text: value }].slice(-30);
+      try {
+        const response = await fetch('api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scene: scene.id, messages: payloadMessages }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.reply) {
+          throw new Error(data.detail || `伺服器回應錯誤 (${response.status})`);
+        }
+        aiHistory.push({ role: 'user', text: value }, { role: 'assistant', text: data.reply });
+        addMessage('user', value, 'ai');
+        addMessage('assistant', data.reply, 'ai');
+        input.value = '';
+        updateMarkers();
+      } catch (error) {
+        chatError.hidden = false;
+        chatError.textContent = `AI 回覆失敗：${error.message || '無法連線至後端'}（未改用 Demo 回覆，請稍後重試或手動切換為 Demo 模式。）`;
+      } finally {
+        isSending = false;
+        sendButton.disabled = false;
+        sendButton.innerHTML = '送出 <span>↑</span>';
+        if (modeToggle) modeToggle.disabled = false;
+        input.focus();
+      }
     });
   } catch (error) { errorBox.hidden = false; errorBox.textContent = error.message || '情境載入失敗，請使用 HTTP 伺服器開啟網站。'; }
 }

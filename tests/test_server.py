@@ -599,7 +599,47 @@ def test_analyze_noun_verb_conjugation_and_particle(monkeypatch):
     assert resp_bad.status_code == 502
 
 
+def test_gpt_oss_chat_disables_reasoning_and_preserves_reply(monkeypatch):
+    fake = FakeGroqClient(reply_text="괜찮아! 자꾸 찍다 보면 늘 거야. DSLR로 찍었어?")
+    client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
+    response = client.post("/api/chat", json={
+        "scene": "free-chat",
+        "messages": [{"role": "user", "text": "사진이 잘 안 나왔어."}],
+    })
+    assert response.status_code == 200
+    assert response.json()["reply"] == fake.chat.completions.reply_text
+    call = fake.chat.completions.calls[0]
+    assert call["reasoning_effort"] == "low"
+    assert call["include_reasoning"] is False
+    assert call["max_completion_tokens"] == 1024
+    assert "max_tokens" not in call
 
 
+def test_chat_rejects_reasoning_leakage(monkeypatch):
+    for leaked in (
+        '괜찮아! User says: "사진이 잘 안 나왔어." We should respond encouragingly. 힘내!',
+        "<think>Analyze the user message.</think> 괜찮아!",
+        "가" * 501,
+    ):
+        fake = FakeGroqClient(reply_text=leaked)
+        client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
+        response = client.post("/api/chat", json={
+            "scene": "free-chat",
+            "messages": [{"role": "user", "text": "사진이 잘 안 나왔어."}],
+        })
+        assert response.status_code == 502
+        assert leaked not in response.text
 
 
+def test_chat_keeps_non_gpt_oss_model_options(monkeypatch):
+    fake = FakeGroqClient()
+    client = make_client(monkeypatch, model="test-groq-model", fake_groq=fake)
+    response = client.post("/api/chat", json={
+        "scene": "gym",
+        "messages": [{"role": "user", "text": "오늘 운동했어."}],
+    })
+    assert response.status_code == 200
+    call = fake.chat.completions.calls[0]
+    assert call["max_tokens"] == 256
+    assert "include_reasoning" not in call
+    assert "reasoning_effort" not in call

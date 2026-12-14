@@ -1,5 +1,11 @@
 [
   {
+    "id": "free-chat",
+    "title_zh": "自由聊天",
+    "description_zh": "不限主題，像韓國朋友一樣隨意聊天",
+    "file": "data/scenarios/free-chat.json"
+  },
+  {
     "id": "gym",
     "title_zh": "健身日常",
     "description_zh": "和朋友聊聊今天的運動",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -12,6 +13,8 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
+from context import ContextBuilder, reply_problem, reflection_events
+
 from groq import BadRequestError, RateLimitError, APITimeoutError
 
 logger = logging.getLogger('izzna')
@@ -36,10 +39,25 @@ class Observation(BaseModel):
     explanation_zh: str
     grammar_zh: str
     practice_zh: str
+    target: str = ""
 
 
 class Review(BaseModel):
     observations: list[Observation] = Field(max_length=20)
+
+
+class EvidenceObservation(BaseModel):
+    evidence: str
+    kind: Literal['error', 'correct_usage']
+    correction: str
+    explanation_zh: str
+    grammar_zh: str
+    practice_zh: str
+    target: str
+
+
+class EvidenceReview(BaseModel):
+    observations: list[EvidenceObservation] = Field(max_length=5)
 
 
 class DraftResult(BaseModel):
@@ -81,6 +99,9 @@ class Memory:
         db.executescript('''
         PRAGMA foreign_keys=ON;
         PRAGMA secure_delete=ON;
+        CREATE TABLE IF NOT EXISTS quarantine (
+          kind TEXT NOT NULL, id TEXT NOT NULL, reason TEXT NOT NULL,
+          PRIMARY KEY(kind,id));
         CREATE TABLE IF NOT EXISTS plans (
           id TEXT PRIMARY KEY, target TEXT NOT NULL, sources TEXT NOT NULL, scene TEXT NOT NULL,
           goal TEXT NOT NULL, opening TEXT NOT NULL, reason TEXT NOT NULL, status TEXT DEFAULT 'planned',
@@ -99,6 +120,7 @@ class Memory:
         ''')
         try:
             db.execute("BEGIN IMMEDIATE")
+            self.isolate_legacy(db)
             yield db
             db.commit()
         except BaseException:
@@ -106,6 +128,22 @@ class Memory:
             raise
         finally:
             db.close()
+
+    def isolate_legacy(self, db):
+        # Non-destructive migration. Only newly discovered bad historical replies
+        # quarantine their already-existing derived events, not future clean work.
+        rows = db.execute("SELECT * FROM messages WHERE role='assistant' AND id NOT IN (SELECT id FROM quarantine WHERE kind='message')").fetchall()
+        for row in rows:
+            reason = reply_problem(row['text'])
+            if not reason:
+                continue
+            db.execute("INSERT OR IGNORE INTO quarantine VALUES ('message',?,?)", (row['id'], reason))
+            db.execute("INSERT OR IGNORE INTO quarantine SELECT 'action',id,'legacy_context' FROM actions WHERE session_id=? AND created_at>=?", (row['session_id'], row['created_at']))
+            db.execute("UPDATE plans SET status='skipped' WHERE session_id=? AND status IN ('planned','active')", (row['session_id'],))
+        for plan in db.execute("SELECT id,sources FROM plans WHERE id NOT IN (SELECT id FROM quarantine WHERE kind='plan')").fetchall():
+            if any(db.execute("SELECT 1 FROM quarantine WHERE kind='action' AND id=?", (src['event_id'],)).fetchone() for src in json.loads(plan['sources'])):
+                db.execute("INSERT OR IGNORE INTO quarantine VALUES ('plan',?,'legacy_evidence')", (plan['id'],))
+                db.execute("UPDATE plans SET status='skipped' WHERE id=?", (plan['id'],))
 
     def session(self, db, sid):
         row = db.execute('SELECT * FROM sessions WHERE id=?', (sid,)).fetchone()
@@ -118,9 +156,17 @@ class Memory:
         result['messages'] = [dict(r) for r in db.execute('SELECT * FROM messages WHERE session_id=? ORDER BY rowid', (sid,))]
         result['events'] = [{**dict(r), 'input': json.loads(r['input']), 'result': json.loads(r['result'])}
                             for r in db.execute('SELECT * FROM actions WHERE session_id=? AND displayed=1 ORDER BY rowid', (sid,))]
+        quarantined = {(r['kind'], r['id']) for r in db.execute('SELECT * FROM quarantine')}
+        for message in result['messages']:
+            message['quarantined'] = ('message', message['id']) in quarantined
+        result['quarantined_events'] = sum(('action', e['id']) in quarantined for e in result['events'])
+        result['events'] = [e for e in result['events'] if ('action', e['id']) not in quarantined]
         counts = {k: sum(e['kind'] == k for e in result['events']) for k in ('lookup', 'analyze', 'hints', 'check', 'review')}
         evidence = {(o['message_id'], o['kind'], o['original']) for e in result['events'] if e['kind'] == 'review' for o in e['result']['observations']}
         counts.update(messages=len(result['messages']), errors=sum(x[1] == 'error' for x in evidence), correct_usages=sum(x[1] == 'correct_usage' for x in evidence))
+        result['practice_results'] = [dict(r) for r in db.execute("SELECT target,result FROM plans WHERE session_id=? AND status='completed' AND id NOT IN (SELECT id FROM quarantine WHERE kind='plan')", (sid,))]
+        for plan in result['practice_results']:
+            plan['outcome'] = json.loads(plan.pop('result')).get('outcome', 'unconfirmed')
         result['counts'] = counts
         return result
 
@@ -159,6 +205,7 @@ def install_learning(app, path, handlers, api):
         with memory.lock, memory.connect() as db:
             db.execute('DELETE FROM plans')
             db.execute('DELETE FROM sessions')
+            db.execute('DELETE FROM quarantine')
         return {'ok': True}
 
     @app.post('/api/learning/display/{action_id}')
@@ -167,6 +214,8 @@ def install_learning(app, path, handlers, api):
             row = db.execute('SELECT * FROM actions WHERE id=?', (str(action_id),)).fetchone()
             if not row:
                 raise HTTPException(404, '找不到結果。')
+            if db.execute("SELECT 1 FROM quarantine WHERE kind='action' AND id=?", (str(action_id),)).fetchone():
+                raise HTTPException(409, '此舊結果已隔離，請重新操作。')
             result = json.loads(row['result'])
             if row['kind'] != 'lookup' or result.get('status') in ('ok', 'ambiguous'):
                 db.execute('UPDATE actions SET displayed=1 WHERE id=?', (str(action_id),))
@@ -187,19 +236,25 @@ def install_learning(app, path, handlers, api):
             if previous:
                 if (previous['session_id'], previous['kind'], previous['input']) != (sid, kind, encoded):
                     raise HTTPException(409, '操作 ID 已用於其他內容。')
+                if db.execute("SELECT 1 FROM quarantine WHERE kind='action' AND id=?", (aid,)).fetchone():
+                    raise HTTPException(409, '此舊結果已隔離，請重新操作。')
                 return json.loads(previous['result'])
-            messages = [{'role': m['role'], 'text': m['text']} for m in session['messages'][-29:]]
+            context = ContextBuilder(memory).build(db, session, ' '.join(str(body.payload.get(k, '')) for k in ('text','query','draft','intent_zh','sentence')))
+            request.state.context = context
+            messages = [{'role': m['role'], 'text': m['text']} for m in context['recent']]
             if kind in handlers:
                 endpoint, model = handlers[kind]
                 data = dict(body.payload, scene=session['scene'], messages=messages)
                 if kind == 'chat':
                     text = body.payload.get('text', '')
+                    if isinstance(text, str) and re.search(r'\[[^\[\]]*[\u3400-\u9fff][^\[\]]*\]', text):
+                        raise HTTPException(422, '請先處理草稿中的中文標記。')
                     data['messages'] = messages + [{'role': 'user', 'text': text}]
                 try:
                     payload = model.model_validate(data)
                 except ValueError as exc:
                     raise HTTPException(422, '輸入欄位無效。') from exc
-                if kind == 'analyze' and (payload.sentence not in {m['text'] for m in session['messages']} or payload.word not in payload.sentence):
+                if kind == 'analyze' and (payload.sentence not in {m['text'] for m in session['messages'] if not m.get('quarantined')} or payload.word not in payload.sentence):
                     raise HTTPException(422, '點詞解析必須來自此會話的真實訊息。')
                 plan = db.execute('SELECT target,goal FROM plans WHERE session_id=?', (sid,)).fetchone()
                 request.state.practice = dict(plan) if plan else None
@@ -226,24 +281,27 @@ def reflect(kind, payload, session, request, api):
         context = {'draft': draft}
         prompt += '這是未送出的草稿。original 必須逐字保留；正確時 correction 為空字串。alternatives 可為空。'
     else:
-        source = session['messages'][-30:]
+        source = [m for m in session['messages'] if not m.get('quarantined')][-30:]
         if not any(m['role'] == 'user' for m in source):
             return {'observations': [], 'exposures': exposures(session), 'scope_message_ids': []}
-        context = {'messages': source, 'learning_events': exposures(session)}
+        evidence = {f'S{i+1}': m for i, m in enumerate(source) if m['role'] == 'user'}
+        context = {'messages': [{'id': next((key for key, value in evidence.items() if value['id'] == m['id']), 'context'), 'role': m['role'], 'text': m['text']} for m in source], 'learning_events': reflection_events(exposures(session))}
         if session.get('practice_target'):
             context['practice_target'] = session['practice_target']
             prompt += '只評估 practice_target 的目標表達。必須以語意、文法、語境判斷實際完成，不能僅因字串出現判正確。無關的正確句子不可列入 observations；證據不足回空陣列。'
 
-        prompt += ('只記錄有真實使用者訊息證據的錯誤或正確用法；message_id 必須引用提供的 user 訊息，'
-                   'original 必須是該訊息完整原文。每項提供 explanation_zh、grammar_zh、practice_zh。'
+        prompt += ('只記錄有真實使用者訊息證據的錯誤或正確用法；必須引用提供的 user 訊息，'
+                   '每項提供 explanation_zh、grammar_zh、practice_zh。'
                    'correct_usage 的 correction 必須為空。沒有證據可回 observations: []。'
-                   '最多選出 5 項最有價值的觀察，每個使用者訊息 ID 最多出現一次。'
-                   '逐字複製 message_id 與完整 original，保留原標點、空格與拼寫，不可修正 original。'
+                   '最多選出 5 項最有價值的觀察，每個使用者訊息最多出現一次。'
+                   '以原文判斷，保留原意、時態與肯定程度。'
                    'error 的 correction 必須是不同於 original 的完整修正句。')
     key, model = api.get_ai_config()
     if not key or not model:
         raise HTTPException(503, '後端尚未設定 AI。')
-    schema = strict_schema(model_type)
+    if kind == 'review':
+        prompt += '輸出 evidence 欄位（例如 S2），只引用 messages 中 user 的短 ID，不輸出 original 或 message_id。後端會映射原文；target 填簡短韓文原形或文法型態，不用整段中文說明。語氣差異、自然的替代表達不能列為 error。'
+    schema = strict_schema(DraftResult if kind == 'check' else EvidenceReview)
     fmt = {'type': 'json_object'}
     if any(model.startswith(p) for p in api.STRICT_JSON_SCHEMA_PREFIXES):
         fmt = {'type': 'json_schema', 'json_schema': {'name': 'reflection', 'strict': True, 'schema': schema}}
@@ -252,17 +310,30 @@ def reflect(kind, payload, session, request, api):
         completion = api.get_groq_client(request, key).chat.completions.create(
             model=model, messages=[{'role': 'system', 'content': prompt + '\nJSON schema: ' + json.dumps(schema)},
                                    {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}],
-            response_format=fmt, reasoning_effort='low', include_reasoning=False,
+            response_format=fmt, **api.reasoning_options(model),
             temperature=0.2, max_completion_tokens=3072)
         stage = 'completion'
         choice = completion.choices[0]
         if getattr(choice, 'finish_reason', None) == 'length':
             raise ValueError('truncated')
         stage = 'schema'
-        result = model_type.model_validate(api.parse_lookup_json(choice.message.content)).model_dump()
+        parsed = api.parse_lookup_json(choice.message.content)
+        if kind == 'review':
+            stage = 'evidence'
+            if len(parsed.get('observations', [])) > 5:
+                raise ValueError('too many observations')
+            for item in parsed.get('observations', []):
+                if 'evidence' in item:
+                    original = evidence.get(item.pop('evidence'))
+                    if original is None:
+                        raise ValueError('invalid evidence alias')
+                    item.update(message_id=original['id'], original=original['text'])
+                elif item.get('message_id') in evidence:
+                    item['message_id'] = evidence[item['message_id']]['id']
+        result = model_type.model_validate(parsed).model_dump()
         stage = 'evidence'
         if kind == 'check':
-            if result['original'] != draft or (result['correctness'] != 'needs_correction' and result['correction']):
+            if result['original'] != draft or (result['correctness'] != 'needs_correction' and result['correction']) or (result['correctness'] == 'needs_correction' and (not result['correction'] or result['correction'] == draft)):
                 raise ValueError('invalid draft evidence')
         else:
             users = {m['id']: m['text'] for m in source if m['role'] == 'user'}

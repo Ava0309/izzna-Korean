@@ -25,7 +25,7 @@ def test_loop(setup, support, fail, empty):
         aid = str(uuid4()); run(practice,'hints',{'hint_type':'vocab'},aid); client.post('/api/learning/display/'+aid)
     fake.chat.completions.reply_text = '좋아!'
     run(practice,'chat',{'text':'오늘 좀 쉬었어.'})
-    assert '쉬다' in fake.chat.completions.calls[-1]['messages'][0]['content']
+    assert '쉬다' in fake.chat.completions.calls[-1]['messages'][1]['content']
     detail = client.get('/api/learning/sessions/'+started['session_id']).json()
     msg = detail['messages'][1]
     observation = dict(message_id=msg['id'],original=msg['text'],kind='correct_usage',correction='',explanation_zh='自然使用目標',grammar_zh='쉬다 → 쉬었어',practice_zh='換情境')

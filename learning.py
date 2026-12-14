@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -11,6 +12,9 @@ from uuid import UUID
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
+from groq import BadRequestError, RateLimitError, APITimeoutError
+
+logger = logging.getLogger('izzna')
 
 
 class SessionInput(BaseModel):
@@ -232,7 +236,10 @@ def reflect(kind, payload, session, request, api):
 
         prompt += ('只記錄有真實使用者訊息證據的錯誤或正確用法；message_id 必須引用提供的 user 訊息，'
                    'original 必須是該訊息完整原文。每項提供 explanation_zh、grammar_zh、practice_zh。'
-                   'correct_usage 的 correction 必須為空。沒有證據可回 observations: []。')
+                   'correct_usage 的 correction 必須為空。沒有證據可回 observations: []。'
+                   '最多選出 5 項最有價值的觀察，每個使用者訊息 ID 最多出現一次。'
+                   '逐字複製 message_id 與完整 original，保留原標點、空格與拼寫，不可修正 original。'
+                   'error 的 correction 必須是不同於 original 的完整修正句。')
     key, model = api.get_ai_config()
     if not key or not model:
         raise HTTPException(503, '後端尚未設定 AI。')
@@ -240,16 +247,20 @@ def reflect(kind, payload, session, request, api):
     fmt = {'type': 'json_object'}
     if any(model.startswith(p) for p in api.STRICT_JSON_SCHEMA_PREFIXES):
         fmt = {'type': 'json_schema', 'json_schema': {'name': 'reflection', 'strict': True, 'schema': schema}}
+    stage = 'request'
     try:
         completion = api.get_groq_client(request, key).chat.completions.create(
             model=model, messages=[{'role': 'system', 'content': prompt + '\nJSON schema: ' + json.dumps(schema)},
                                    {'role': 'user', 'content': json.dumps(context, ensure_ascii=False)}],
             response_format=fmt, reasoning_effort='low', include_reasoning=False,
             temperature=0.2, max_completion_tokens=3072)
+        stage = 'completion'
         choice = completion.choices[0]
         if getattr(choice, 'finish_reason', None) == 'length':
             raise ValueError('truncated')
+        stage = 'schema'
         result = model_type.model_validate(api.parse_lookup_json(choice.message.content)).model_dump()
+        stage = 'evidence'
         if kind == 'check':
             if result['original'] != draft or (result['correctness'] != 'needs_correction' and result['correction']):
                 raise ValueError('invalid draft evidence')
@@ -266,8 +277,25 @@ def reflect(kind, payload, session, request, api):
                     raise ValueError('missing correction')
             result.update(exposures=exposures(session), scope_message_ids=[m['id'] for m in source])
         return result
+    except RateLimitError as exc:
+        logger.warning("Reflection %s: rate limit", kind)
+        raise HTTPException(429, 'AI 回饋請求過於頻繁，未建立學習成果。') from exc
+    except (APITimeoutError, TimeoutError) as exc:
+        logger.warning("Reflection %s: timeout", kind)
+        raise HTTPException(504, 'AI 回饋連線逾時，未建立學習成果。') from exc
+    except BadRequestError as exc:
+        status, code = api.extract_bad_request_info(exc)
+        logger.warning("Reflection %s: BadRequest status=%s code=%s", kind, status, code)
+        raise HTTPException(502, 'AI 回饋請求遭拒，未建立學習成果。請查看後端紀錄。') from exc
     except Exception as exc:
-        raise HTTPException(502, 'AI 回饋失敗或證據驗證未通過，未建立學習成果，請稍後再試。') from exc
+        logger.warning("Reflection %s: stage=%s error=%s", kind, stage, type(exc).__name__)
+        detail = {
+            'request': 'AI 回饋服務暫時無法回應',
+            'completion': 'AI 回饋不完整或未回傳內容',
+            'schema': 'AI 回饋格式不符合要求',
+            'evidence': 'AI 回饋引用的訊息或原句未通過證據驗證',
+        }[stage]
+        raise HTTPException(502, detail + '，未建立學習成果。') from exc
 
 
 def exposures(session):

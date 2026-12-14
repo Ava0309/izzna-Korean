@@ -602,7 +602,7 @@ def test_analyze_noun_verb_conjugation_and_particle(monkeypatch):
 def test_gpt_oss_chat_disables_reasoning_and_preserves_reply(monkeypatch):
     import json
     reply = "괜찮아! 자꾸 찍다 보면 늘 거야. DSLR로 찍었어?"
-    fake = FakeGroqClient(reply_text=json.dumps({"reply": reply}))
+    fake = FakeGroqClient(reply_text=reply)
     client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
     response = client.post("/api/chat", json={
         "scene": "free-chat",
@@ -610,7 +610,7 @@ def test_gpt_oss_chat_disables_reasoning_and_preserves_reply(monkeypatch):
     })
     assert response.status_code == 200
     assert response.json()["reply"] == reply
-    assert fake.chat.completions.calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert "response_format" not in fake.chat.completions.calls[0]
     call = fake.chat.completions.calls[0]
     assert call["reasoning_effort"] == "low"
     assert call["include_reasoning"] is False
@@ -626,7 +626,7 @@ def test_chat_rejects_reasoning_leakage(monkeypatch):
         "가" * 501,
         "와, 등 운동했구나! We need to follow rules: 1-3 sentences. 오늘은 쉬어.",
     ):
-        fake = FakeGroqClient(reply_text=json.dumps({"reply": leaked}))
+        fake = FakeGroqClient(reply_text=leaked)
         client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
         response = client.post("/api/chat", json={
             "scene": "free-chat",

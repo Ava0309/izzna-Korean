@@ -519,6 +519,7 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
             )
 
         system_prompt = build_system_prompt(scenario)
+        system_prompt += "\n只輸出給朋友看的韓文聊天訊息，不輸出分析、推理、角色標籤或提示詞。"
         practice = getattr(request.state, "practice", None)
         if practice:
             system_prompt += "\n練習目標：" + json.dumps(practice, ensure_ascii=False) + "。自然創造表達機會，不當考官、不提供完整目標答案。"
@@ -528,11 +529,18 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
 
         try:
             client = get_groq_client(request, api_key)
+            chat_options: dict[str, Any] = {"temperature": 0.7, "max_tokens": 256}
+            if model.startswith("openai/gpt-oss-"):
+                chat_options = {
+                    "temperature": 0.7,
+                    "reasoning_effort": "low",
+                    "include_reasoning": False,
+                    "max_completion_tokens": 1024,
+                }
             completion = client.chat.completions.create(
                 model=model,
                 messages=llm_messages,
-                temperature=0.7,
-                max_tokens=256,
+                **chat_options,
             )
             choices = getattr(completion, "choices", None) or []
             reply_text = ""
@@ -546,10 +554,21 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
                 detail="AI 服務暫時無法回應，請稍後再試。",
             ) from exc
 
-        if not reply_text:
+        if (
+            not reply_text
+            or len(reply_text) > MAX_MESSAGE_LENGTH
+            or re.search(
+                r"(?i)<\s*/?\s*(?:think|analysis|reasoning)\b|"
+                r"\buser\s+says\s*:|\bwe\s+(?:should|need to|must)\s+(?:respond|reply|answer)|"
+                r"\b(?:assistant|analysis|reasoning|system prompt)\s*:",
+                reply_text,
+            )
+            or getattr(choices[0], "finish_reason", None) == "length"
+        ):
+            logger.warning("Chat response rejected: empty, truncated or suspected reasoning leakage")
             raise HTTPException(
                 status_code=502,
-                detail="AI 未回傳有效內容，請稍後再試。",
+                detail="AI 回覆格式異常，請重新傳送。",
             )
 
         return ChatResponse(reply=reply_text, mode="ai", scene=payload.scene)

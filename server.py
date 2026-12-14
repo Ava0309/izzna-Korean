@@ -523,19 +523,37 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
         practice = getattr(request.state, "practice", None)
         if practice:
             system_prompt += "\n練習目標：" + json.dumps(practice, ensure_ascii=False) + "。自然創造表達機會，不當考官、不提供完整目標答案。"
+        structured_chat = model.startswith("openai/gpt-oss-")
+        if structured_chat:
+            system_prompt += '\n以 JSON 物件回傳，唯一欄位 reply 是 1–3 句自然韓文對話。不可包含任何分析、英文規則或自我指示。練習目標是引導使用者表達，不是要求 AI 自己使用該文法。'
         llm_messages = [{"role": "system", "content": system_prompt}]
         for item in payload.messages:
+            if item.role == "assistant" and re.search(r"(?:\b[A-Za-z]+\b[\s,]+){4}\b[A-Za-z]+\b", item.text):
+                continue
             llm_messages.append({"role": item.role, "content": item.text})
 
         try:
             client = get_groq_client(request, api_key)
             chat_options: dict[str, Any] = {"temperature": 0.7, "max_tokens": 256}
-            if model.startswith("openai/gpt-oss-"):
+            if structured_chat:
                 chat_options = {
                     "temperature": 0.7,
                     "reasoning_effort": "low",
                     "include_reasoning": False,
                     "max_completion_tokens": 1024,
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "chat_reply",
+                            "strict": True,
+                            "schema": {
+                                "type": "object",
+                                "properties": {"reply": {"type": "string"}},
+                                "required": ["reply"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
                 }
             completion = client.chat.completions.create(
                 model=model,
@@ -547,6 +565,11 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
             if choices:
                 message_obj = getattr(choices[0], "message", None)
                 reply_text = (getattr(message_obj, "content", "") or "").strip()
+                if structured_chat:
+                    parsed = json.loads(reply_text)
+                    if not isinstance(parsed, dict) or set(parsed) != {"reply"} or not isinstance(parsed["reply"], str):
+                        raise ValueError("invalid chat response")
+                    reply_text = parsed["reply"].strip()
         except Exception as exc:  # noqa: BLE001
             logger.warning("Groq API 呼叫失敗 (%s)", type(exc).__name__)
             raise HTTPException(
@@ -557,6 +580,8 @@ def create_app(memory_path: Path | None = None) -> FastAPI:
         if (
             not reply_text
             or len(reply_text) > MAX_MESSAGE_LENGTH
+            or (structured_chat and not re.search(r"[가-힣]", reply_text))
+            or re.search(r"(?:\b[A-Za-z]+\b[\s,]+){4}\b[A-Za-z]+\b", reply_text)
             or re.search(
                 r"(?i)<\s*/?\s*(?:think|analysis|reasoning)\b|"
                 r"\buser\s+says\s*:|\bwe\s+(?:should|need to|must)\s+(?:respond|reply|answer)|"

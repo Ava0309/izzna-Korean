@@ -7,3 +7,15 @@
 #memory-content { overflow-wrap:anywhere; }
 #memory-content > button { display:block; margin:8px 0; }
 .memory-data { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
+
+/* Learning tools stay secondary to the conversation. */
+:root{--muted:#607366;--space:12px;--small-radius:10px}
+.learning-menu{flex:1;min-width:150px;border:0}.learning-menu>summary{padding:9px 12px;color:var(--green);font-size:12px}
+.learning-menu .learning-actions{margin-top:0;padding-bottom:var(--space)}
+.composer p,.hint-caption,.message-name,.word-label,.sidebar-intro p{color:var(--muted)}
+#memory-status:empty{display:none}#memory-status{font-size:12px;line-height:1.7}
+#memory-content p{line-height:1.8}#memory-content details{margin:var(--space) 0}
+.danger{margin-top:24px;background:var(--white);color:#8b4036}
+button:disabled{cursor:wait;opacity:.65}.word-row,.dialog-top h2{overflow-wrap:anywhere}
+.dialog-top{position:sticky;top:-26px;background:var(--white);z-index:1}.close{flex:none}
+@media(max-width:700px){.input-row input{font-size:16px}.learning-actions{gap:6px}.conversation-head>div{min-width:0}.online{display:none}}

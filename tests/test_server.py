@@ -235,8 +235,8 @@ def test_lookup_context_aware_and_unlisted_word(monkeypatch):
     assert body["candidates"][0]["lemma"] == "근육통"
 
     sent = fake_groq.chat.completions.calls[0]["messages"]
-    assert "오늘 [肌肉痠痛]" in sent[0]["content"]
-    assert "오늘 운동했어?" in sent[0]["content"]
+    assert "오늘 [肌肉痠痛]" in sent[-1]["content"]
+    assert "오늘 운동했어?" in sent[-1]["content"]
 
     unlisted_payload = {
         "status": "ok",
@@ -347,8 +347,8 @@ def test_lookup_uses_json_object_and_handles_retry_truncation_schema_timeout(mon
         assert resp.status_code == 200
     assert fake_ok.chat.completions.calls[0]["response_format"] == {"type": "json_object"}
     assert fake_ok.chat.completions.calls[0]["max_completion_tokens"] == 2048
-    assert fake_ok.chat.completions.calls[0]["reasoning_effort"] == "low"
-    assert fake_ok.chat.completions.calls[0]["include_reasoning"] is False
+    assert "reasoning_effort" not in fake_ok.chat.completions.calls[0]
+    assert "include_reasoning" not in fake_ok.chat.completions.calls[0]
 
     # 2. Retry once on invalid JSON then succeed
     class RetryOnceCompletions:
@@ -500,8 +500,8 @@ def test_hints_on_demand_for_ideas_vocab_grammar_sentence_reference(monkeypatch)
         assert resp.status_code == 200
         assert resp.json() == {"mode": "ai", "hint_type": hint_type, "items": mock_items}
         sent = fake.chat.completions.calls[0]["messages"]
-        assert "想說今天練背很累" in sent[0]["content"]
-        assert "오늘 [練背]" in sent[0]["content"]
+        assert "想說今天練背很累" in sent[-1]["content"]
+        assert "오늘 [練背]" in sent[-1]["content"]
 
     client_bad = make_client(monkeypatch, fake_groq=FakeGroqClient(reply_text="not json"))
     resp_bad = client_bad.post("/api/hints", json={"scene": "gym", "hint_type": "ideas"})

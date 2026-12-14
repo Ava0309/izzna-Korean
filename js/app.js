@@ -26,9 +26,9 @@ async function home() {
     const [scenes, health] = await Promise.all([loadJSON('data/scenarios/index.json'), fetchHealth()]);
     if (health?.ai_configured) {
       const badge = $('#mode-badge');
-      if (badge) { badge.innerHTML = '<i></i> AI CHAT'; badge.classList.add('is-ai'); }
+      if (badge) { badge.innerHTML = '<i></i> AI 聊天'; badge.classList.add('is-ai'); }
       const foot = $('#home-foot');
-      if (foot) foot.textContent = '✳ 已連接本機 AI 後端，進入情境將啟用多輪 AI 對話；提示與查詞仍為 Demo 資料。';
+      if (foot) foot.textContent = '✳ 已連接本機 AI 後端，進入情境將啟用多輪 AI 對話與按需學習輔助。';
     }
     container.replaceChildren();
     const icons = ['💪', '☕', '🌿'];
@@ -36,7 +36,7 @@ async function home() {
       const card = element('a', 'scene-card');
       card.href = `chat.html?scene=${encodeURIComponent(scene.id)}`;
       const top = element('div', 'card-top');
-      top.append(element('span', 'card-icon', icons[index % icons.length]), element('span', 'card-number', `0${index + 1} / CONVERSATION`));
+      top.append(element('span', 'card-icon', icons[index % icons.length]), element('span', 'card-number', `0${index + 1} / 聊天`));
       card.append(top, element('h3', '', scene.title_zh), element('p', '', scene.description_zh));
       const bottom = element('div', 'card-bottom');
       bottom.append(element('span', '', '開始聊天'), element('span', 'arrow', '↗'));
@@ -53,7 +53,7 @@ async function chat() {
     if (!entry) throw new Error('找不到這個情境，請回首頁選擇。');
     const scene = await loadJSON(entry.file);
     if (scene.id !== id) throw new Error('情境資料不一致，請回首頁重新選擇。');
-    $('#chat-app').hidden = false;
+
     $('#scene-title').textContent = scene.title_zh;
     $('#scene-description').textContent = scene.description_zh;
     $('#scene-icon').textContent = scene.emoji || '✳';
@@ -63,11 +63,16 @@ async function chat() {
     let sessionPromise = null;
     let learningBusy = 0;
     let pendingChat = null;
+    let clearing = false;
     async function memoryRequest(path, options = {}) {
-      const response = await fetch(`api/learning${path}`, options);
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail || '學習紀錄讀寫失敗');
-      return data;
+      if (clearing && options.method !== 'DELETE') throw new Error('正在清除紀錄，請稍候。');
+      learningBusy++;
+      try {
+        const response = await fetch(`api/learning${path}`, options);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '學習紀錄讀寫失敗');
+        return data;
+      } finally { learningBusy--; }
     }
     const jsonOptions = (body) => ({method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     async function loadSession() {
@@ -98,6 +103,7 @@ async function chat() {
       return sessionPromise;
     }
     async function learningFetch(path, options) {
+      if (clearing) throw new Error('正在清除紀錄，請稍候。');
       const current = await ensureSession();
       const kind = path.split('/').pop();
       const payload = JSON.parse(options.body);
@@ -111,7 +117,8 @@ async function chat() {
       }
       learningBusy++;
       try {
-        const response = await fetch(`api/learning/actions/${kind}`, jsonOptions({id: actionId, session_id: current.id, payload}));
+        const fetched = await fetch(`api/learning/actions/${kind}`, jsonOptions({id: actionId, session_id: current.id, payload}));
+        const response = new Response(await fetched.text(), {status: fetched.status, headers: fetched.headers});
         response.learningActionId = actionId;
         return response;
       } finally { learningBusy--; }
@@ -191,17 +198,19 @@ async function chat() {
         showAnalyzedWord(data);
         await recordDisplayed(response);
       } catch (error) {
+        if (mode !== 'ai' || !dialog.open || token !== analyzeRequest || version !== modeVersion) return;
         $('#word-content').replaceChildren(
           element('p', 'lookup-status', `AI 解析失敗：${error.message || '無法連線'}（未捏造解析結果，請稍後再試。）`)
         );
       }
     }
+    dialog.addEventListener('close', () => { analyzeRequest++; });
     $('#close-dialog').addEventListener('click', () => dialog.close());
     dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
     const aiAvailable = Boolean(health?.ai_configured);
     let mode = aiAvailable ? 'ai' : 'demo';
     let isSending = false;
-    const aiHistory = learningSession ? learningSession.messages.map(({role, text}) => ({role, text})) : (scene.opening_ko ? [{ role: 'assistant', text: scene.opening_ko }] : []);
+    const aiHistory = learningSession ? learningSession.messages.filter(m => !m.quarantined).map(({role, text}) => ({role, text})) : (scene.opening_ko ? [{ role: 'assistant', text: scene.opening_ko }] : []);
     let turn = 0;
 
     function addMessage(role, text, sourceMode = mode) {
@@ -251,14 +260,14 @@ async function chat() {
       const lookupLabel = $('#lookup-mode-label');
       const hintsLabel = $('#hints-mode-label');
       if (mode === 'ai') {
-        if (badge) { badge.innerHTML = '<i></i> AI CHAT'; badge.classList.add('is-ai'); }
-        if (noticeText) noticeText.textContent = '✳ AI 模式：對話、查韓文、右側提示與點詞解析皆由後端 LLM 依上下文生成。';
+        if (badge) { badge.innerHTML = '<i></i> AI 聊天'; badge.classList.add('is-ai'); }
+        if (noticeText) noticeText.textContent = '✳ AI 聊天：需要時再查詞、看提示或回顧，照自己的步調聊。';
         if (toggle) { toggle.hidden = false; toggle.textContent = '切換為 Demo 模式'; }
         if (lookupLabel) lookupLabel.textContent = 'AI 動態查詞';
         if (hintsLabel) hintsLabel.textContent = 'AI 動態提示';
         aiHistory.forEach((message) => addMessage(message.role, message.text, 'ai'));
       } else {
-        if (badge) { badge.innerHTML = '<i></i> DEMO MODE'; badge.classList.remove('is-ai'); }
+        if (badge) { badge.innerHTML = '<i></i> 示範模式'; badge.classList.remove('is-ai'); }
         if (noticeText) {
           noticeText.textContent = aiAvailable
             ? '✳ Demo 模式：目前為情境固定回覆、固定提示與 Demo 詞庫，不呼叫 AI。'
@@ -297,8 +306,11 @@ async function chat() {
     }
 
     $('#mode-toggle')?.addEventListener('click', () => {
-      if (isSending || !aiAvailable) return;
+      if (isSending || clearing || !aiAvailable) return;
       modeVersion++;
+      requestId++; analyzeRequest++;
+      dialog.close(); memoryDialog.close();
+      result.replaceChildren();
       mode = mode === 'ai' ? 'demo' : 'ai';
       renderConversation();
     });
@@ -333,6 +345,7 @@ async function chat() {
           list(hintTargetMap[hintType], data.items, (li, item) => { li.textContent = item; });
           await recordDisplayed(response);
         } catch (error) {
+          if (mode !== 'ai' || version !== modeVersion || !detailsEl.open || hintRequests.get(hintType) !== hintToken) return;
           target.replaceChildren(element('p', 'lookup-status', `AI 提示失敗：${error.message || '無法連線'}（未改用 Demo 提示）`));
         }
       });
@@ -394,7 +407,7 @@ async function chat() {
       try {
         if (mode === 'demo') {
           const entry = await lookupChinese(query);
-          if (currentRequest !== requestId) return;
+          if (currentRequest !== requestId || version !== modeVersion || mode !== 'demo' || !panel.open) return;
           result.replaceChildren();
           if (!entry) { result.append(element('p', 'lookup-status', 'Demo 詞庫尚未收錄這個詞語，請試試其他詞。')); return; }
           const card = element('div', 'lookup-result-card');
@@ -451,7 +464,7 @@ async function chat() {
         });
         if (panel.open) await recordDisplayed(response);
       } catch (error) {
-        if (currentRequest === requestId) {
+        if (currentRequest === requestId && version === modeVersion && panel.open) {
           const msg = mode === 'ai'
             ? 'AI 查詞連線失敗，請稍後再試（未改用 Demo 詞庫）。'
             : '詞庫載入失敗，請稍後再試。';
@@ -466,8 +479,12 @@ async function chat() {
     });
     const memoryDialog = $('#memory-dialog');
     const memoryContent = $('#memory-content');
+    let memoryVersion = 0;
+    memoryDialog.addEventListener('close', () => { memoryVersion++; });
     $('#close-memory').addEventListener('click', () => memoryDialog.close());
     function showMemory(title) {
+      memoryVersion++;
+      $('#clear-learning').hidden = title !== '歷史學習紀錄';
       $('#memory-title').textContent = title;
       memoryContent.replaceChildren();
       if (!memoryDialog.open) memoryDialog.showModal();
@@ -475,7 +492,7 @@ async function chat() {
     function row(label, value) {
       if (value) memoryContent.append(element('p', '', `${label}：${value}`));
     }
-    function renderReflection(data, isDraft) {
+    function renderReflection(data, isDraft, includeExposures = true) {
       if (isDraft) {
         row('原始草稿（尚未送出）', data.original);
         row('正確性', {correct:'正確', needs_correction:'需要修正', uncertain:'無法確定'}[data.correctness]);
@@ -486,14 +503,18 @@ async function chat() {
         row('回顧範圍', '最近最多 30 則訊息及 30 筆已顯示輔助紀錄；單次正確不代表完全掌握。');
         if (!data.observations.length) row('回饋', '目前沒有足夠證據可列出錯誤或正確用法。');
         data.observations.forEach(item => {
+          memoryContent.append(element('hr'));
           row(item.kind === 'error' ? '實際錯誤' : '表現良好的用法', item.original);
-          row('來源訊息 ID', item.message_id); row('修正', item.correction);
+          row('可以這樣修正', item.correction);
           row('說明', item.explanation_zh); row('文法與詞形', item.grammar_zh); row('建議加強', item.practice_zh);
         });
-        renderEvents(data.exposures || []);
+        if (includeExposures && data.exposures?.length) {
+          const help = element('details'); help.append(element('summary', '', '這次用過的輔助（查過不等於答錯）'));
+          renderEvents(data.exposures, help); memoryContent.append(help);
+        }
       }
     }
-    function renderEvents(events) {
+    function renderEvents(events, container = memoryContent) {
       const labels = {lookup:'中文查詞', analyze:'點詞解析', hints:'已顯示提示', check:'草稿檢查', review:'對話回顧'};
       events.filter(e => e.kind !== 'chat').forEach(event => {
         const section = element('details'); section.append(element('summary', '', `${labels[event.kind]} ${event.created_at || ''}`));
@@ -513,85 +534,136 @@ async function chat() {
           }
           appendFields(event.result);
         }
-        memoryContent.append(section);
+        container.append(section);
       });
     }
     async function reflectDraftOrReview(kind, button) {
       if (mode !== 'ai') { $('#memory-status').textContent = 'Demo 不產生學習回饋，請切換 AI 模式。'; return; }
+      if (isSending || clearing) { $('#memory-status').textContent = '請等這則聊天完成後再回顧。'; return; }
       const original = draft.value;
       button.disabled = true;
       showMemory(kind === 'check' ? '檢查這句' : '學習回顧'); row('狀態', '分析中…');
+      const token = memoryVersion;
       try {
         const response = await learningFetch(`api/${kind}`, jsonOptions(kind === 'check' ? {draft: original} : {}));
         const data = await response.json();
         if (!response.ok) throw new Error(data.detail || '回饋失敗');
+        if (token !== memoryVersion || !memoryDialog.open) return;
         memoryContent.replaceChildren(); renderReflection(data, kind === 'check');
-      } catch (error) { memoryContent.replaceChildren(element('p', '', error.message)); }
+      } catch (error) { if (token === memoryVersion && memoryDialog.open) memoryContent.replaceChildren(element('p', '', error.message + '，可關閉後重試。')); }
       finally { button.disabled = false; }
     }
     $('#check-sentence').addEventListener('click', event => reflectDraftOrReview('check', event.currentTarget));
     $('#review-session').addEventListener('click', event => reflectDraftOrReview('review', event.currentTarget));
     $('#learning-history').addEventListener('click', async () => {
       showMemory('歷史學習紀錄');
+      row('狀態', '讀取中…');
+      const token = memoryVersion;
       try {
         const sessions = await memoryRequest('/sessions');
+        if (token !== memoryVersion || !memoryDialog.open) return;
+        memoryContent.replaceChildren();
         if (!sessions.length) row('紀錄', '尚無學習紀錄。');
         sessions.forEach(session => {
-          const button = element('button', 'lookup-button', `${session.scene} · ${session.created_at}`); button.type = 'button';
+          const button = element('button', 'lookup-button', `${index.find(x => x.id === session.scene)?.title_zh || '聊天'} · ${new Date(session.created_at).toLocaleString('zh-TW')}`); button.type = 'button';
           button.addEventListener('click', async () => {
+            const detailToken = ++memoryVersion;
+            button.disabled = true;
             try {
-              const detail = await memoryRequest(`/sessions/${session.id}`); showMemory('會話紀錄');
-              row('會話 ID', detail.id);
-              row('統計', `訊息 ${detail.counts.messages}／查詞 ${detail.counts.lookup}／點詞 ${detail.counts.analyze}／提示 ${detail.counts.hints}／草稿檢查 ${detail.counts.check}／回顧 ${detail.counts.review}／有證據錯誤 ${detail.counts.errors}／正確用法 ${detail.counts.correct_usages}`);
-              detail.messages.forEach(message => row(`${message.role === 'user' ? '我' : 'AI／情境開場'} [${message.id}]`, message.text));
+              const detail = await memoryRequest(`/sessions/${session.id}`);
+              if (detailToken !== memoryVersion || !memoryDialog.open) return;
+              showMemory('會話紀錄');
+
+              row('聊天紀錄', `${detail.counts.messages} 則訊息`);
+              row('用過的輔助', `查詞 ${detail.counts.lookup} 次、點詞 ${detail.counts.analyze} 次、提示 ${detail.counts.hints} 次；求助不等於答錯。`);
+              row('回顧發現', `${detail.counts.correct_usages} 個正確用法、${detail.counts.errors} 個待練習問題。`);
+              (detail.practice_results || []).forEach(item => row(item.target, {independent:'曾無輔助正確使用', assisted:'曾有輔助正確使用', needs_practice:'這次需要再練習'}[item.outcome] || '尚待確認'));
+              if (detail.quarantined_events) row('舊資料', '部分異常回覆與相關分析已隔離，原始紀錄仍保留。');
+              detail.messages.forEach(message => row(message.role === 'user' ? '我' : '朋友', message.quarantined ? '這則舊回覆已隔離，不再用於聊天或學習。' : message.text));
               renderEvents(detail.events);
-            } catch (error) { row('錯誤', error.message); }
+            } catch (error) { if (detailToken === memoryVersion && memoryDialog.open) row('錯誤', error.message); }
+            finally { button.disabled = false; }
           }); memoryContent.append(button);
         });
-      } catch (error) { row('錯誤', error.message); }
+      } catch (error) { if (token === memoryVersion && memoryDialog.open) row('錯誤', error.message); }
     });
     $('#clear-learning').addEventListener('click', async () => {
-      if (learningBusy || isSending) { $('#memory-status').textContent = '請等待目前請求結束後再清除。'; return; }
+      if (learningBusy || isSending || sessionPromise || clearing) { $('#memory-status').textContent = '請等待目前請求結束後再清除。'; return; }
       if (!confirm('確定清除所有本機學習紀錄？此操作無法復原。')) return;
+      clearing = true;
       try {
         await memoryRequest('', {method:'DELETE'});
         Object.keys(localStorage).filter(key => key.startsWith('izzna-session:')).forEach(key => localStorage.removeItem(key));
         learningSession = null; pendingChat = null; analyzeCache.clear();
+        modeVersion++; requestId++; analyzeRequest++; practiceId = null;
+        result.replaceChildren(); dialog.close();
         const cleanUrl = new URL(location.href); cleanUrl.searchParams.delete('plan'); history.replaceState(null, '', cleanUrl);
-        $('#finish-practice').hidden = true;
+        $('#finish-practice').hidden = true; $('#exit-practice').hidden = true;
         aiHistory.splice(0, aiHistory.length, ...(scene.opening_ko ? [{role:'assistant', text:scene.opening_ko}] : []));
         renderConversation(); memoryDialog.close();
         $('#memory-status').textContent = '已清除本機學習紀錄。';
       } catch (error) { $('#memory-status').textContent = error.message; }
+      finally { clearing = false; }
     });
-    const practiceId = new URLSearchParams(location.search).get('plan');
-    async function showPlan(plan) {
+    let practiceId = new URLSearchParams(location.search).get('plan');
+    function planButton(label, action) {
+      const button = element('button', 'lookup-button', label); button.type = 'button';
+      button.addEventListener('click', async () => {
+        if (learningBusy || isSending) return;
+        button.disabled = true;
+        const token = memoryVersion;
+        try { await action(token); } catch (error) { row('暫時無法完成', error.message); }
+        finally { button.disabled = false; }
+      });
+      memoryContent.append(button);
+    }
+    async function showPlan(plan, expectedVersion = null) {
+      if (expectedVersion !== null && (expectedVersion !== memoryVersion || !memoryDialog.open)) return;
       showMemory('個人化練習');
       if (plan.status === 'insufficient') { row('提示', plan.message); return; }
-      row('目標', plan.target); row('原因', plan.reason); row('情境', plan.scene); row('練習目標', plan.goal);
-      row('狀態', plan.status); row('優先度', `${plan.priority_before} → ${plan.priority_after}`);
-      plan.sources.forEach(source => row('來源', `${source.category} · ${source.event_id}`));
-      if (plan.result.outcome) row('練習結果', {independent:'無輔助完成',assisted:'有輔助完成',unconfirmed:'尚未確認'}[plan.result.outcome]);
-      if (plan.result.reflection) renderReflection(plan.result.reflection, false);
-      const button = element('button', 'lookup-button', '開始練習'); button.type = 'button';
-      if (plan.status !== 'completed') {
-        button.addEventListener('click', async () => {
-          button.disabled = true;
-          try { const started = await memoryRequest(`/plans/${plan.id}/start`, jsonOptions({})); location.href = `chat.html?scene=${encodeURIComponent(started.scene)}&plan=${started.id}`; }
-          catch (error) { row('錯誤', error.message); button.disabled = false; }
-        }); memoryContent.append(button);
+      row('這次練習', plan.target);
+      row('為什麼練習', plan.reason);
+      row('換個話題', index.find(x => x.id === plan.scene)?.title_zh || '日常聊天');
+      row('怎麼開始', plan.goal);
+      const states = {planned:'準備好了，隨時開始', active:'練習中，可以繼續聊天', completed:'這輪練習已完成', skipped:'已略過，保留原本紀錄'};
+      row('目前進度', states[plan.status]);
+      const outcomes = {independent:'這次能獨立使用，下次會減少複習頻率。', assisted:'這次借助提示完成，之後再換個話題試試。', needs_practice:'已找到需要練習的地方，下次會優先安排。', unconfirmed:'目前還沒有足夠證據，可以繼續聊或稍後再試。'};
+      row('這次的收穫', outcomes[plan.result.outcome]);
+      row('狀態', plan.result.message);
+      if (plan.result.reflection) renderReflection(plan.result.reflection, false, false);
+      if (plan.status === 'planned' || plan.status === 'active') {
+        planButton(plan.session_id ? '繼續練習' : '開始練習', async token => {
+          const started = await memoryRequest(`/plans/${plan.id}/start`, jsonOptions({}));
+          if (token !== memoryVersion || !memoryDialog.open) return;
+          location.href = `chat.html?scene=${encodeURIComponent(started.scene)}&plan=${started.id}`;
+        });
+        if (plan.result.message) planButton('重試回顧', async token => showPlan(await memoryRequest(`/plans/${plan.id}/finish`, jsonOptions({})), token));
+        planButton('略過這個練習', async token => {
+          await memoryRequest(`/plans/${plan.id}/skip`, jsonOptions({}));
+          if (token !== memoryVersion || !memoryDialog.open) return;
+          if (practiceId === plan.id) { location.href = `chat.html?scene=${encodeURIComponent(scene.id)}`; return; }
+          await showPlan(await memoryRequest('/plans', jsonOptions({})), token);
+        });
+      } else {
+        planButton('下一個練習', async token => showPlan(await memoryRequest('/plans', jsonOptions({})), token));
       }
+      planButton('回到一般聊天', async () => { location.href = `chat.html?scene=${encodeURIComponent(scene.id)}`; });
     }
     $('#personal-practice').addEventListener('click', async () => {
       if (mode !== 'ai') { $('#memory-status').textContent = '個人化練習僅供 AI 模式使用。'; return; }
-      try { await showPlan(await memoryRequest('/plans', jsonOptions({}))); }
+      if (learningBusy || isSending) return;
+      showMemory('個人化練習'); row('狀態', '整理練習中…');
+      const token = memoryVersion;
+      try { const plan = await memoryRequest('/plans', jsonOptions({})); if (token === memoryVersion && memoryDialog.open) await showPlan(plan); }
       catch (error) { $('#memory-status').textContent = error.message; }
     });
     $('#finish-practice').hidden = !practiceId;
     $('#finish-practice').addEventListener('click', async event => {
-      if (mode !== 'ai' || isSending) return;
+      if (mode !== 'ai' || isSending || learningBusy) return;
       const button = event.currentTarget; button.disabled = true;
-      try { await showPlan(await memoryRequest(`/plans/${practiceId}/finish`, jsonOptions({}))); }
+      showMemory('練習回顧'); row('狀態', '整理這次練習…');
+      const token = memoryVersion;
+      try { const plan = await memoryRequest(`/plans/${practiceId}/finish`, jsonOptions({})); if (token === memoryVersion && memoryDialog.open) await showPlan(plan); }
       catch (error) { $('#memory-status').textContent = error.message; }
       finally { button.disabled = false; }
     });
@@ -599,14 +671,32 @@ async function chat() {
       const plan = await memoryRequest(`/plans/${practiceId}`);
       $('#memory-status').textContent = `練習目標：${plan.goal}`;
     }
+    $('#exit-practice').hidden = !practiceId;
+    $('#exit-practice').addEventListener('click', () => { location.href = `chat.html?scene=${encodeURIComponent(scene.id)}`; });
+    $('#new-conversation').addEventListener('click', async () => {
+      if (mode !== 'ai' || learningBusy || isSending || clearing) return;
+      if (practiceId) { location.href = `chat.html?scene=${encodeURIComponent(scene.id)}`; return; }
+      try {
+        const saved = crypto.randomUUID();
+        learningSession = await memoryRequest('/sessions', jsonOptions({id:saved, scene:scene.id}));
+        localStorage.setItem(sessionKey, saved);
+        pendingChat = null; analyzeCache.clear(); modeVersion++;
+        aiHistory.splice(0, aiHistory.length, ...learningSession.messages.map(({role,text}) => ({role,text})));
+        result.replaceChildren(); renderConversation();
+        $('#memory-status').textContent = '已開始新聊天，舊對話仍保留在學習紀錄。';
+      } catch (error) { $('#memory-status').textContent = error.message; }
+    });
+    $('#chat-app').hidden = false;
+    $('#chat-loading').hidden = true;
     const sendButton = $('#chat-form .send');
     const chatError = $('#chat-error');
     const modeToggle = $('#mode-toggle');
     $('#chat-form').addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (isSending) return;
+      if (isSending || clearing) return;
       const input = $('#message-input');
-      const value = input.value.trim();
+      const submittedDraft = input.value;
+      const value = submittedDraft.trim();
       if (!value) return;
       if (markers().length) { $('#draft-warning').hidden = false; input.focus(); return; }
       chatError.hidden = true;
@@ -639,8 +729,9 @@ async function chat() {
         aiHistory.push({ role: 'user', text: value }, { role: 'assistant', text: data.reply });
         addMessage('user', value, 'ai');
         addMessage('assistant', data.reply, 'ai');
-        input.value = '';
+        if (input.value === submittedDraft) input.value = '';
         updateMarkers();
+        renderStaticOrResetHints();
       } catch (error) {
         chatError.hidden = false;
         chatError.textContent = `AI 回覆失敗：${error.message || '無法連線至後端'}（未改用 Demo 回覆，請稍後重試或手動切換為 Demo 模式。）`;
@@ -652,6 +743,6 @@ async function chat() {
         input.focus();
       }
     });
-  } catch (error) { errorBox.hidden = false; errorBox.textContent = error.message || '情境載入失敗，請使用 HTTP 伺服器開啟網站。'; }
+  } catch (error) { $('#chat-loading').hidden = true; errorBox.hidden = false; errorBox.textContent = error.message || '情境載入失敗，請使用 HTTP 伺服器開啟網站。'; }
 }
 if (document.body.dataset.page === 'home') home(); else chat();

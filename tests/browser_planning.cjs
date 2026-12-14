@@ -1,0 +1,21 @@
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const assert=require('node:assert/strict');
+(async()=>{
+ const browser=await chromium.launch({executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true});
+ const page=await browser.newPage(); const errors=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.goto('http://127.0.0.1:8765/chat.html?scene=gym');
+ await page.locator('details[data-hint="vocab"] summary').click();
+ await page.getByText('쉬다 · 休息',{exact:true}).waitFor();
+ await page.locator('#personal-practice').click();
+ await page.getByText('目標：쉬다',{exact:true}).waitFor();
+ await page.getByRole('button',{name:'開始練習',exact:true}).click();
+ await page.waitForURL(/plan=/);assert(!page.url().includes('scene=gym'));
+ await page.locator('#message-input').fill('오늘 좀 쉬었어.');
+ await page.locator('#chat-form .send').click();
+ await page.locator('.message-row.user').waitFor();
+ await page.locator('#finish-practice').click();
+ await page.getByText('練習結果：無輔助完成',{exact:true}).waitFor();
+ await page.getByText('優先度：3 → 2',{exact:true}).waitFor();
+ assert.deepEqual(errors,[]);console.log('PASS F08 plan → different scene → chat → reflection → priority update');
+ await browser.close();
+})().catch(e=>{console.error(e);process.exit(1)});

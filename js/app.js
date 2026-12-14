@@ -58,8 +58,73 @@ async function chat() {
     $('#scene-description').textContent = scene.description_zh;
     $('#scene-icon').textContent = scene.emoji || '✳';
     document.title = `${scene.title_zh} — izzna`;
+    const sessionKey = `izzna-session:${scene.id}`;
+    let learningSession = null;
+    let sessionPromise = null;
+    let learningBusy = 0;
+    let pendingChat = null;
+    async function memoryRequest(path, options = {}) {
+      const response = await fetch(`api/learning${path}`, options);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || '學習紀錄讀寫失敗');
+      return data;
+    }
+    const jsonOptions = (body) => ({method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    async function loadSession() {
+      if (learningSession) return learningSession;
+      const planId = new URLSearchParams(location.search).get('plan');
+      if (planId) {
+        const plan = await memoryRequest(`/plans/${planId}`);
+        if (plan.scene !== scene.id || !plan.session_id) throw new Error('練習與情境不符');
+        learningSession = await memoryRequest(`/sessions/${plan.session_id}`);
+        return learningSession;
+      }
+      let saved = localStorage.getItem(sessionKey);
+      if (saved) {
+        try { learningSession = await memoryRequest(`/sessions/${saved}`); return learningSession; }
+        catch (error) {
+          // Recreate only after a confirmed deletion, not after a network failure.
+          const sessions = await memoryRequest('/sessions');
+          if (sessions.some(item => item.id === saved)) throw error;
+        }
+      }
+      saved = crypto.randomUUID();
+      learningSession = await memoryRequest('/sessions', jsonOptions({id: saved, scene: scene.id}));
+      localStorage.setItem(sessionKey, saved);
+      return learningSession;
+    }
+    async function ensureSession() {
+      if (!sessionPromise) sessionPromise = loadSession().finally(() => { sessionPromise = null; });
+      return sessionPromise;
+    }
+    async function learningFetch(path, options) {
+      const current = await ensureSession();
+      const kind = path.split('/').pop();
+      const payload = JSON.parse(options.body);
+      if (kind === 'chat') payload.text = payload.messages.at(-1).text;
+      delete payload.messages;
+      const fingerprint = JSON.stringify(payload);
+      let actionId = crypto.randomUUID();
+      if (kind === 'chat') {
+        if (pendingChat?.fingerprint === fingerprint) actionId = pendingChat.id;
+        else pendingChat = {fingerprint, id: actionId};
+      }
+      learningBusy++;
+      try {
+        const response = await fetch(`api/learning/actions/${kind}`, jsonOptions({id: actionId, session_id: current.id, payload}));
+        response.learningActionId = actionId;
+        return response;
+      } finally { learningBusy--; }
+    }
+    async function recordDisplayed(response) {
+      try { await memoryRequest(`/display/${response.learningActionId}`, jsonOptions({})); }
+      catch (error) { $('#memory-status').textContent = '結果已顯示，但紀錄確認失敗；請重新操作後確認歷史紀錄。'; }
+    }
+    if (health?.ai_configured) await ensureSession();
     const dialog = $('#word-dialog');
     const analyzeCache = new Map();
+    let analyzeRequest = 0;
+    let modeVersion = 0;
     function renderWordFields(title, fields) {
       $('#word-title').textContent = title;
       const content = $('#word-content'); content.replaceChildren();
@@ -96,6 +161,8 @@ async function chat() {
       dialog.showModal();
     }
     async function analyzeWord(word, sentence) {
+      const token = ++analyzeRequest;
+      const version = modeVersion;
       const cacheKey = `${sentence}\u0000${word}`;
       if (analyzeCache.has(cacheKey)) {
         showAnalyzedWord(analyzeCache.get(cacheKey));
@@ -105,7 +172,7 @@ async function chat() {
       $('#word-content').replaceChildren(element('p', 'lookup-status', '解析中…'));
       dialog.showModal();
       try {
-        const response = await fetch('api/analyze', {
+        const response = await learningFetch('api/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -119,8 +186,10 @@ async function chat() {
         if (!response.ok || !data.lemma) {
           throw new Error(data.detail || `伺服器錯誤 (${response.status})`);
         }
+        if (mode !== 'ai' || !dialog.open || token !== analyzeRequest || version !== modeVersion) return;
         analyzeCache.set(cacheKey, data);
         showAnalyzedWord(data);
+        await recordDisplayed(response);
       } catch (error) {
         $('#word-content').replaceChildren(
           element('p', 'lookup-status', `AI 解析失敗：${error.message || '無法連線'}（未捏造解析結果，請稍後再試。）`)
@@ -132,7 +201,7 @@ async function chat() {
     const aiAvailable = Boolean(health?.ai_configured);
     let mode = aiAvailable ? 'ai' : 'demo';
     let isSending = false;
-    const aiHistory = scene.opening_ko ? [{ role: 'assistant', text: scene.opening_ko }] : [];
+    const aiHistory = learningSession ? learningSession.messages.map(({role, text}) => ({role, text})) : (scene.opening_ko ? [{ role: 'assistant', text: scene.opening_ko }] : []);
     let turn = 0;
 
     function addMessage(role, text, sourceMode = mode) {
@@ -229,18 +298,23 @@ async function chat() {
 
     $('#mode-toggle')?.addEventListener('click', () => {
       if (isSending || !aiAvailable) return;
+      modeVersion++;
       mode = mode === 'ai' ? 'demo' : 'ai';
       renderConversation();
     });
     renderConversation();
+    const hintRequests = new Map();
     document.querySelectorAll('details[data-hint]').forEach((detailsEl) => {
       detailsEl.addEventListener('toggle', async () => {
         if (!detailsEl.open || mode !== 'ai') return;
         const hintType = detailsEl.dataset.hint;
+        const hintToken = crypto.randomUUID();
+        const version = modeVersion;
+        hintRequests.set(hintType, hintToken);
         const target = $(hintTargetMap[hintType]);
         target.replaceChildren(element('p', 'lookup-status', '生成提示中…'));
         try {
-          const response = await fetch('api/hints', {
+          const response = await learningFetch('api/hints', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -255,7 +329,9 @@ async function chat() {
           if (!response.ok || !Array.isArray(data.items)) {
             throw new Error(data.detail || `伺服器錯誤 (${response.status})`);
           }
+          if (mode !== 'ai' || version !== modeVersion || !detailsEl.open || hintRequests.get(hintType) !== hintToken) return;
           list(hintTargetMap[hintType], data.items, (li, item) => { li.textContent = item; });
+          await recordDisplayed(response);
         } catch (error) {
           target.replaceChildren(element('p', 'lookup-status', `AI 提示失敗：${error.message || '無法連線'}（未改用 Demo 提示）`));
         }
@@ -311,6 +387,7 @@ async function chat() {
     }
     async function runLookup(query, marker = null) {
       const currentRequest = ++requestId;
+      const version = modeVersion;
       result.replaceChildren();
       if (!query.trim()) { result.append(element('p', 'lookup-status', '請輸入想查詢的中文詞語。')); return; }
       result.append(element('p', 'lookup-status', '查詢中…'));
@@ -330,7 +407,7 @@ async function chat() {
           return;
         }
 
-        const response = await fetch('api/lookup', {
+        const response = await learningFetch('api/lookup', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -341,7 +418,7 @@ async function chat() {
           }),
         });
         const data = await response.json().catch(() => ({}));
-        if (currentRequest !== requestId) return;
+        if (currentRequest !== requestId || mode !== 'ai' || version !== modeVersion || !panel.open) return;
         result.replaceChildren();
         if (!response.ok) {
           result.append(element('p', 'lookup-status', `AI 查詞失敗：${data.detail || `伺服器錯誤 (${response.status})`}（未改用 Demo 詞庫）`));
@@ -372,6 +449,7 @@ async function chat() {
           appendMarkerForms(card, candidate.forms || [candidate.recommended_form], marker);
           result.append(card);
         });
+        if (panel.open) await recordDisplayed(response);
       } catch (error) {
         if (currentRequest === requestId) {
           const msg = mode === 'ai'
@@ -386,6 +464,141 @@ async function chat() {
     $('#lookup-input').addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); selectedMarker = null; runLookup(event.currentTarget.value); }
     });
+    const memoryDialog = $('#memory-dialog');
+    const memoryContent = $('#memory-content');
+    $('#close-memory').addEventListener('click', () => memoryDialog.close());
+    function showMemory(title) {
+      $('#memory-title').textContent = title;
+      memoryContent.replaceChildren();
+      if (!memoryDialog.open) memoryDialog.showModal();
+    }
+    function row(label, value) {
+      if (value) memoryContent.append(element('p', '', `${label}：${value}`));
+    }
+    function renderReflection(data, isDraft) {
+      if (isDraft) {
+        row('原始草稿（尚未送出）', data.original);
+        row('正確性', {correct:'正確', needs_correction:'需要修正', uncertain:'無法確定'}[data.correctness]);
+        row('自然度', data.naturalness_zh); row('必要修正', data.correction);
+        row('說明', data.explanation_zh); row('文法與詞形', data.grammar_zh);
+        data.alternatives.forEach(value => row('可選替代表達（不代表原句錯誤）', value));
+      } else {
+        row('回顧範圍', '最近最多 30 則訊息及 30 筆已顯示輔助紀錄；單次正確不代表完全掌握。');
+        if (!data.observations.length) row('回饋', '目前沒有足夠證據可列出錯誤或正確用法。');
+        data.observations.forEach(item => {
+          row(item.kind === 'error' ? '實際錯誤' : '表現良好的用法', item.original);
+          row('來源訊息 ID', item.message_id); row('修正', item.correction);
+          row('說明', item.explanation_zh); row('文法與詞形', item.grammar_zh); row('建議加強', item.practice_zh);
+        });
+        renderEvents(data.exposures || []);
+      }
+    }
+    function renderEvents(events) {
+      const labels = {lookup:'中文查詞', analyze:'點詞解析', hints:'已顯示提示', check:'草稿檢查', review:'對話回顧'};
+      events.filter(e => e.kind !== 'chat').forEach(event => {
+        const section = element('details'); section.append(element('summary', '', `${labels[event.kind]} ${event.created_at || ''}`));
+        if (event.kind === 'check' || event.kind === 'review') {
+          const button = element('button', 'lookup-button', '查看回饋'); button.type = 'button';
+          button.addEventListener('click', () => { showMemory(labels[event.kind]); renderReflection(event.result, event.kind === 'check'); }); section.append(button);
+        } else {
+          const fields = {query:'中文查詢', hint_type:'提示種類', items:'提示內容', surface:'所點詞語', lemma:'原形', pos:'詞性', meaning_zh:'中文意思', recommended_form:'適合語境詞形', forms:'詞形', conjugation_zh:'詞形變化', stem_zh:'詞幹', ending_zh:'詞尾', transformation_zh:'變形與縮約', context_meaning_zh:'當句語意', example_ko:'例句', example_zh:'例句翻譯', difference_zh:'差異', note_zh:'補充說明'};
+          const hintNames = {ideas:'回覆方向', vocab:'單字', grammar:'文法', sentence:'句型', reference:'參考說法'};
+          function appendFields(data) {
+            Object.entries(data).forEach(([key, value]) => {
+              if (key === 'candidates') { value.forEach(appendFields); return; }
+              if (!fields[key] || !value) return;
+              const display = key === 'hint_type' ? hintNames[value] : (Array.isArray(value) ? value.join('；') : value);
+              section.append(element('p', '', `${fields[key]}：${display}`));
+            });
+          }
+          appendFields(event.result);
+        }
+        memoryContent.append(section);
+      });
+    }
+    async function reflectDraftOrReview(kind, button) {
+      if (mode !== 'ai') { $('#memory-status').textContent = 'Demo 不產生學習回饋，請切換 AI 模式。'; return; }
+      const original = draft.value;
+      button.disabled = true;
+      showMemory(kind === 'check' ? '檢查這句' : '學習回顧'); row('狀態', '分析中…');
+      try {
+        const response = await learningFetch(`api/${kind}`, jsonOptions(kind === 'check' ? {draft: original} : {}));
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || '回饋失敗');
+        memoryContent.replaceChildren(); renderReflection(data, kind === 'check');
+      } catch (error) { memoryContent.replaceChildren(element('p', '', error.message)); }
+      finally { button.disabled = false; }
+    }
+    $('#check-sentence').addEventListener('click', event => reflectDraftOrReview('check', event.currentTarget));
+    $('#review-session').addEventListener('click', event => reflectDraftOrReview('review', event.currentTarget));
+    $('#learning-history').addEventListener('click', async () => {
+      showMemory('歷史學習紀錄');
+      try {
+        const sessions = await memoryRequest('/sessions');
+        if (!sessions.length) row('紀錄', '尚無學習紀錄。');
+        sessions.forEach(session => {
+          const button = element('button', 'lookup-button', `${session.scene} · ${session.created_at}`); button.type = 'button';
+          button.addEventListener('click', async () => {
+            try {
+              const detail = await memoryRequest(`/sessions/${session.id}`); showMemory('會話紀錄');
+              row('會話 ID', detail.id);
+              row('統計', `訊息 ${detail.counts.messages}／查詞 ${detail.counts.lookup}／點詞 ${detail.counts.analyze}／提示 ${detail.counts.hints}／草稿檢查 ${detail.counts.check}／回顧 ${detail.counts.review}／有證據錯誤 ${detail.counts.errors}／正確用法 ${detail.counts.correct_usages}`);
+              detail.messages.forEach(message => row(`${message.role === 'user' ? '我' : 'AI／情境開場'} [${message.id}]`, message.text));
+              renderEvents(detail.events);
+            } catch (error) { row('錯誤', error.message); }
+          }); memoryContent.append(button);
+        });
+      } catch (error) { row('錯誤', error.message); }
+    });
+    $('#clear-learning').addEventListener('click', async () => {
+      if (learningBusy || isSending) { $('#memory-status').textContent = '請等待目前請求結束後再清除。'; return; }
+      if (!confirm('確定清除所有本機學習紀錄？此操作無法復原。')) return;
+      try {
+        await memoryRequest('', {method:'DELETE'});
+        Object.keys(localStorage).filter(key => key.startsWith('izzna-session:')).forEach(key => localStorage.removeItem(key));
+        learningSession = null; pendingChat = null; analyzeCache.clear();
+        const cleanUrl = new URL(location.href); cleanUrl.searchParams.delete('plan'); history.replaceState(null, '', cleanUrl);
+        $('#finish-practice').hidden = true;
+        aiHistory.splice(0, aiHistory.length, ...(scene.opening_ko ? [{role:'assistant', text:scene.opening_ko}] : []));
+        renderConversation(); memoryDialog.close();
+        $('#memory-status').textContent = '已清除本機學習紀錄。';
+      } catch (error) { $('#memory-status').textContent = error.message; }
+    });
+    const practiceId = new URLSearchParams(location.search).get('plan');
+    async function showPlan(plan) {
+      showMemory('個人化練習');
+      if (plan.status === 'insufficient') { row('提示', plan.message); return; }
+      row('目標', plan.target); row('原因', plan.reason); row('情境', plan.scene); row('練習目標', plan.goal);
+      row('狀態', plan.status); row('優先度', `${plan.priority_before} → ${plan.priority_after}`);
+      plan.sources.forEach(source => row('來源', `${source.category} · ${source.event_id}`));
+      if (plan.result.outcome) row('練習結果', {independent:'無輔助完成',assisted:'有輔助完成',unconfirmed:'尚未確認'}[plan.result.outcome]);
+      if (plan.result.reflection) renderReflection(plan.result.reflection, false);
+      const button = element('button', 'lookup-button', '開始練習'); button.type = 'button';
+      if (plan.status !== 'completed') {
+        button.addEventListener('click', async () => {
+          button.disabled = true;
+          try { const started = await memoryRequest(`/plans/${plan.id}/start`, jsonOptions({})); location.href = `chat.html?scene=${encodeURIComponent(started.scene)}&plan=${started.id}`; }
+          catch (error) { row('錯誤', error.message); button.disabled = false; }
+        }); memoryContent.append(button);
+      }
+    }
+    $('#personal-practice').addEventListener('click', async () => {
+      if (mode !== 'ai') { $('#memory-status').textContent = '個人化練習僅供 AI 模式使用。'; return; }
+      try { await showPlan(await memoryRequest('/plans', jsonOptions({}))); }
+      catch (error) { $('#memory-status').textContent = error.message; }
+    });
+    $('#finish-practice').hidden = !practiceId;
+    $('#finish-practice').addEventListener('click', async event => {
+      if (mode !== 'ai' || isSending) return;
+      const button = event.currentTarget; button.disabled = true;
+      try { await showPlan(await memoryRequest(`/plans/${practiceId}/finish`, jsonOptions({}))); }
+      catch (error) { $('#memory-status').textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+    if (practiceId && mode === 'ai') {
+      const plan = await memoryRequest(`/plans/${practiceId}`);
+      $('#memory-status').textContent = `練習目標：${plan.goal}`;
+    }
     const sendButton = $('#chat-form .send');
     const chatError = $('#chat-error');
     const modeToggle = $('#mode-toggle');
@@ -413,7 +626,7 @@ async function chat() {
 
       const payloadMessages = [...aiHistory, { role: 'user', text: value }].slice(-30);
       try {
-        const response = await fetch('api/chat', {
+        const response = await learningFetch('api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ scene: scene.id, messages: payloadMessages }),
@@ -422,6 +635,7 @@ async function chat() {
         if (!response.ok || !data.reply) {
           throw new Error(data.detail || `伺服器回應錯誤 (${response.status})`);
         }
+        pendingChat = null;
         aiHistory.push({ role: 'user', text: value }, { role: 'assistant', text: data.reply });
         addMessage('user', value, 'ai');
         addMessage('assistant', data.reply, 'ai');

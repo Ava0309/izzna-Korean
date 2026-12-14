@@ -496,7 +496,7 @@ def get_groq_client(request: Request, api_key: str) -> Any:
     return Groq(api_key=api_key, timeout=20.0, max_retries=1)
 
 
-def create_app() -> FastAPI:
+def create_app(memory_path: Path | None = None) -> FastAPI:
     application = FastAPI(title="izzna API", docs_url=None, redoc_url=None, openapi_url=None)
     application.state.groq_client = None
 
@@ -519,6 +519,9 @@ def create_app() -> FastAPI:
             )
 
         system_prompt = build_system_prompt(scenario)
+        practice = getattr(request.state, "practice", None)
+        if practice:
+            system_prompt += "\n練習目標：" + json.dumps(practice, ensure_ascii=False) + "。自然創造表達機會，不當考官、不提供完整目標答案。"
         llm_messages = [{"role": "system", "content": system_prompt}]
         for item in payload.messages:
             llm_messages.append({"role": item.role, "content": item.text})
@@ -843,6 +846,13 @@ def create_app() -> FastAPI:
         except (json.JSONDecodeError, ValidationError, ValueError) as exc:
             logger.warning("AI 解析回傳格式無效 (%s)", type(exc).__name__)
             raise HTTPException(status_code=502, detail="AI 解析回傳格式無效，請稍後再試。") from exc
+
+    from learning import install_learning
+    import sys
+    install_learning(application, memory_path or BASE_DIR / ".local" / "learning.sqlite3", {
+        "chat": (chat, ChatRequest), "lookup": (lookup, LookupRequest),
+        "hints": (hints, HintsRequest), "analyze": (analyze, AnalyzeRequest),
+    }, sys.modules[__name__])
 
     @application.get("/", include_in_schema=False)
     def serve_root() -> FileResponse:

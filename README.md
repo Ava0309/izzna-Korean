@@ -2,7 +2,38 @@
 
 用自然韓文和 AI 朋友聊天，需要時才查詞、看提示或回顧。介面採繁體中文；預設韓語半語，餐廳等情境依場合使用敬語。網站支援本機 AI 模式與 GitHub Pages 靜態 Demo。
 
-目前為 **P6 可執行原型**。F01–F08 已實作並進行 mock 後端與瀏覽器整合驗證；**本次沒有真實 Groq API 驗收，不能據此保證模型韓語品質或上游結構化輸出成功率**。詳見 [功能狀態](docs/IMPLEMENTATION_STATUS.md) 與 [P6 審查紀錄](docs/P6_REVIEW.md)。
+目前為 **v1.0 核心功能交付版**（2026-12-14）。F01–F08 已實作。P6 開發環境回報 48 項 mock pytest 與三組瀏覽器整合測試通過；合併後使用者以真實 API 進行七組操作驗收，原先草稿輔助標為失敗、隨後回覆已無問題，其餘六組均回報通過。這是有限的手動驗收，不是全面語言品質或長期 API 成功率評測。詳見 [功能狀態](docs/IMPLEMENTATION_STATUS.md)、[P6 審查紀錄](docs/P6_REVIEW.md) 與 [交付報告](docs/FINAL_REPORT.md)。
+
+## 系統架構與 Agent Workflow
+
+```mermaid
+flowchart TD
+    U["使用者：韓文聊天／中文意圖"] --> UI["Web UI · HTML / CSS / JS"]
+    UI --> API["FastAPI"]
+    API --> C["Context Builder"]
+    DB[("SQLite：會話、事件、計畫、隔離")] --> C
+    C --> G["Groq：聊天／教學模型"]
+    G --> V["輸出與來源驗證"]
+    V --> UI
+    V --> DB
+    API --> P["規則式 Planning"]
+    DB --> P
+    P --> UI
+```
+
+```mermaid
+flowchart LR
+    A["Conversation"] --> B["Scaffolding：按需輔助"]
+    A --> R["Reflection：主動回顧"]
+    B --> R
+    B --> M["Memory：來源紀錄"]
+    R --> M
+    M --> P["Planning：選擇目標"]
+    P --> N["跨情境練習"]
+    N --> R
+```
+
+這是使用者主動觸發、由程式控制狀態的學習循環，而非完全自主的多代理系統。聊天與教學使用 LLM，記憶檢索、資料驗證及目標排序由程式負責。
 
 ## 本機使用
 
@@ -89,7 +120,7 @@ PLAYWRIGHT_MODULE=/tmp/izzna-browser-test/node_modules/playwright node tests/bro
 PLAYWRIGHT_MODULE=/tmp/izzna-browser-test/node_modules/playwright node tests/browser_p6.cjs
 ```
 
-測試預設使用 macOS Google Chrome；P6 腳本可用 `CHROME_PATH` 指定其他執行檔。後端驗證與瀏覽器案例詳見功能狀態；尚需用實際配置少量檢查韓文自然度、完整中文意圖理解及真實 JSON 穩定性。
+測試預設使用 macOS Google Chrome；P6 腳本可用 `CHROME_PATH` 指定其他執行檔。後端驗證與瀏覽器案例詳見功能狀態；合併後已進行有限的使用者操作驗收；真實 JSON 長期成功率及韓語品質仍未量化。
 
 ## 靜態 Demo 與新增情境
 

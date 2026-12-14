@@ -600,14 +600,17 @@ def test_analyze_noun_verb_conjugation_and_particle(monkeypatch):
 
 
 def test_gpt_oss_chat_disables_reasoning_and_preserves_reply(monkeypatch):
-    fake = FakeGroqClient(reply_text="괜찮아! 자꾸 찍다 보면 늘 거야. DSLR로 찍었어?")
+    import json
+    reply = "괜찮아! 자꾸 찍다 보면 늘 거야. DSLR로 찍었어?"
+    fake = FakeGroqClient(reply_text=json.dumps({"reply": reply}))
     client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
     response = client.post("/api/chat", json={
         "scene": "free-chat",
         "messages": [{"role": "user", "text": "사진이 잘 안 나왔어."}],
     })
     assert response.status_code == 200
-    assert response.json()["reply"] == fake.chat.completions.reply_text
+    assert response.json()["reply"] == reply
+    assert fake.chat.completions.calls[0]["response_format"]["json_schema"]["strict"] is True
     call = fake.chat.completions.calls[0]
     assert call["reasoning_effort"] == "low"
     assert call["include_reasoning"] is False
@@ -616,12 +619,14 @@ def test_gpt_oss_chat_disables_reasoning_and_preserves_reply(monkeypatch):
 
 
 def test_chat_rejects_reasoning_leakage(monkeypatch):
+    import json
     for leaked in (
         '괜찮아! User says: "사진이 잘 안 나왔어." We should respond encouragingly. 힘내!',
         "<think>Analyze the user message.</think> 괜찮아!",
         "가" * 501,
+        "와, 등 운동했구나! We need to follow rules: 1-3 sentences. 오늘은 쉬어.",
     ):
-        fake = FakeGroqClient(reply_text=leaked)
+        fake = FakeGroqClient(reply_text=json.dumps({"reply": leaked}))
         client = make_client(monkeypatch, model="openai/gpt-oss-120b", fake_groq=fake)
         response = client.post("/api/chat", json={
             "scene": "free-chat",
